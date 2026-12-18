@@ -20,5 +20,5 @@
 |---|---|---|---|---|
 | Owner (OWNER_ID) | ✅ | ✅ | ✅ | any user's VPS |
 | Main admin | ✅ | ✅ | ❌ | any user's VPS |
-| Admin | ❌ | ❌ | ❌ | any user's VPS |
+| Admin | ✅ | ❌ | ❌ | any user's VPS |
 | Normal user | ❌ | ❌ | ❌ | only their own |
