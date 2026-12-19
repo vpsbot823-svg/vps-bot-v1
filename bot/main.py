@@ -8,6 +8,7 @@ import asyncio
 import json
 import os
 import random
+import re
 import secrets
 import sqlite3
 import string
@@ -15,6 +16,7 @@ import time
 from typing import Optional
 
 import aiohttp
+from aiohttp import web
 import discord
 from discord import app_commands
 
@@ -58,9 +60,13 @@ def node_label(key: str) -> str:
     return ("Local Node " if key[0] == "L" else "High Local Node ") + key[1:]
 
 
-def node_cfg(key: str):
+def node_token_for(key: str):
+    """Secret token for a node slot: made by /node-add (database), else from NODES_JSON."""
+    r = db.execute("SELECT token FROM node_tokens WHERE node_key=?", (key,)).fetchone()
+    if r:
+        return r["token"]
     c = NODES.get(key)
-    return c if c and c.get("url") and c.get("token") else None
+    return c.get("token") if c and c.get("token") else None
 
 
 # ───────────────────────── database ─────────────────────────
@@ -70,6 +76,7 @@ db.executescript(
     """
 CREATE TABLE IF NOT EXISTS staff(user_id INTEGER PRIMARY KEY, role TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS node_tokens(node_key TEXT PRIMARY KEY, token TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS vps(
   id TEXT PRIMARY KEY, owner_id INTEGER NOT NULL, node TEXT NOT NULL,
   ram INTEGER, cpu INTEGER, disk INTEGER, os TEXT, created_at REAL,
@@ -140,40 +147,94 @@ class NodeError(Exception):
     pass
 
 
+# ───────────── reverse-connected nodes ─────────────
+# Each node agent (running on any VPS) dials OUT to this bot over a WebSocket.
+# No public port is needed on the VPS. The bot sends requests down that socket.
+class Hub:
+    def __init__(self):
+        self.conns: dict = {}      # node key -> websocket
+        self.info: dict = {}       # node key -> last health info
+        self.pending: dict = {}    # request id -> Future
+
+    async def handler(self, request: web.Request):
+        ws = web.WebSocketResponse(heartbeat=20, max_msg_size=8 * 1024 * 1024)
+        await ws.prepare(request)
+        key = None
+        try:
+            hello = await asyncio.wait_for(ws.receive_json(), timeout=15)
+            key, token = hello.get("node"), hello.get("token", "")
+            expected = node_token_for(key) if key in ALL_NODE_KEYS else None
+            if not expected or not secrets.compare_digest(str(expected), str(token)):
+                await ws.send_json({"type": "error", "detail": "Bad node key or token"})
+                await ws.close()
+                return ws
+            old = self.conns.get(key)
+            if old is not None and not old.closed:
+                await old.close()
+            self.conns[key] = ws
+            self.info[key] = hello.get("info", {})
+            await ws.send_json({"type": "ok"})
+            print(f"Node {key} connected")
+            async for msg in ws:
+                if msg.type != aiohttp.WSMsgType.TEXT:
+                    continue
+                data = json.loads(msg.data)
+                if data.get("type") == "hello":
+                    self.info[key] = data.get("info", {})
+                elif data.get("type") == "response":
+                    fut = self.pending.pop(data.get("id"), None)
+                    if fut and not fut.done():
+                        fut.set_result(data)
+        except Exception as e:
+            print(f"Node socket error: {type(e).__name__}")
+        finally:
+            if key and self.conns.get(key) is ws:
+                self.conns.pop(key, None)
+                self.info.pop(key, None)
+                print(f"Node {key} disconnected")
+        return ws
+
+    async def call(self, key: str, method: str, path: str, body=None, timeout: int = 30):
+        ws = self.conns.get(key)
+        if ws is None or ws.closed:
+            raise NodeError("Node is offline (agent not connected).")
+        rid = secrets.token_hex(8)
+        fut = asyncio.get_running_loop().create_future()
+        self.pending[rid] = fut
+        try:
+            await ws.send_json({"type": "request", "id": rid, "method": method, "path": path, "body": body})
+            res = await asyncio.wait_for(fut, timeout=timeout)
+        except asyncio.TimeoutError:
+            raise NodeError("Node took too long to answer.")
+        except ConnectionError:
+            raise NodeError("Node disconnected.")
+        finally:
+            self.pending.pop(rid, None)
+        if res.get("status", 500) >= 400:
+            raise NodeError(str(res.get("data", {}).get("detail", f"Node returned HTTP {res.get('status')}")))
+        return res.get("data", {})
+
+
+hub = Hub()
+
+
 async def node_call(key: str, method: str, path: str, body=None, timeout: int = 30):
-    cfg = node_cfg(key)
-    if not cfg:
-        raise NodeError("This node is not configured.")
-    try:
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=timeout)) as s:
-            async with s.request(
-                method, cfg["url"].rstrip("/") + path, json=body, headers={"X-Token": cfg["token"]}
-            ) as r:
-                try:
-                    data = await r.json(content_type=None)
-                except Exception:
-                    data = {}
-                if r.status >= 400:
-                    raise NodeError(str(data.get("detail", f"Node returned HTTP {r.status}")))
-                return data
-    except (aiohttp.ClientError, asyncio.TimeoutError) as e:
-        raise NodeError(f"Unreachable ({type(e).__name__})") from e
+    return await hub.call(key, method, path, body, timeout)
 
 
-NODE_ERRORS: dict = {}  # node key -> last reason it was offline
+NODE_ERRORS: dict = {}  # kept for the dropdown text
 
 
 async def all_node_status() -> dict:
-    async def one(k):
-        try:
-            data = await node_call(k, "GET", "/health", timeout=10)
+    out = {}
+    for k in ALL_NODE_KEYS:
+        if k in hub.conns and not hub.conns[k].closed:
+            out[k] = hub.info.get(k) or {"running": 0}
             NODE_ERRORS.pop(k, None)
-            return k, data
-        except NodeError as e:
-            NODE_ERRORS[k] = str(e)
-            return k, None
-
-    return dict(await asyncio.gather(*(one(k) for k in ALL_NODE_KEYS)))
+        else:
+            out[k] = None
+            NODE_ERRORS[k] = "agent not connected" if node_token_for(k) else "not configured"
+    return out
 
 
 def fmt_uptime(s: float) -> str:
@@ -205,6 +266,12 @@ class VPSBot(discord.Client):
         self.tree = GuardedTree(self)
 
     async def setup_hook(self):
+        app = web.Application()
+        app.router.add_get("/ws", hub.handler)
+        app.router.add_get("/", lambda r: web.Response(text="ok"))
+        runner = web.AppRunner(app)
+        await runner.setup()
+        await web.TCPSite(runner, "0.0.0.0", int(os.getenv("PORT", "8080"))).start()
         if GUILD_ID:
             g = discord.Object(id=int(GUILD_ID))
             self.tree.copy_global_to(guild=g)
@@ -213,7 +280,7 @@ class VPSBot(discord.Client):
             await self.tree.sync()
 
     async def on_ready(self):
-        print(f"Logged in as {self.user} | nodes configured: {sum(1 for k in ALL_NODE_KEYS if node_cfg(k))}/22")
+        print(f"Logged in as {self.user} | nodes configured: {sum(1 for k in ALL_NODE_KEYS if node_token_for(k))}/22 (agents connect on /ws)")
 
 
 bot = VPSBot()
@@ -269,11 +336,11 @@ class NodeSelect(discord.ui.Select):
         opts = []
         for k in keys:
             info = flow.status.get(k)
-            desc = (
-                f"Online • {info.get('running', 0)} running"
-                if info
-                else f"Offline • {NODE_ERRORS.get(k, 'unknown')}"[:100]
-            )
+            if info:
+                b = info.get("backend", "?")
+                desc = "Online • no VPS backend" if b == "none" else f"Online • {b} • {info.get('running', 0)} running"
+            else:
+                desc = f"Offline • {NODE_ERRORS.get(k, 'unknown')}"[:100]
             opts.append(
                 discord.SelectOption(label=node_label(k), value=k, description=desc, emoji="🟢" if info else "🔴")
             )
@@ -284,6 +351,10 @@ class NodeSelect(discord.ui.Select):
         key = self.values[0]
         if not self.flow.status.get(key):
             return await interaction.response.send_message("That node is offline. Pick another.", ephemeral=True)
+        if self.flow.status[key].get("backend") == "none":
+            return await interaction.response.send_message(
+                "That node is connected but can't host VPS (no Docker or PRoot). Pick another.", ephemeral=True
+            )
         self.flow.node = key
         await interaction.response.edit_message(embed=self.flow.embed("**Select an operating system:**"), view=OSView(self.flow))
 
@@ -388,7 +459,7 @@ class ConfirmReinstall(OwnedView):
         v = get_vps(self.vid)
         await interaction.response.edit_message(content="⏳ Reinstalling… this can take a few minutes.", view=None)
         try:
-            await node_call(v["node"], "POST", f"/vps/{v['id']}/reinstall", {"os": v["os"]}, timeout=780)
+            await node_call(v["node"], "POST", f"/vps/{v['id']}/reinstall", {"os": v["os"], "ram": v["ram"], "cpu": v["cpu"], "disk": v["disk"]}, timeout=780)
             await interaction.edit_original_response(content="✅ Reinstall complete. The VPS is running.")
         except NodeError as e:
             await interaction.edit_original_response(content=f"❌ {e}")
@@ -616,6 +687,51 @@ async def bot_switch(interaction: discord.Interaction, state: app_commands.Choic
     )
 
 
+# ───────────────────────── /node-add ─────────────────────────
+NODE_CHOICES = [app_commands.Choice(name=node_label(k), value=k) for k in ALL_NODE_KEYS]
+
+
+def bot_ws_url():
+    dom = (os.getenv("PUBLIC_URL") or os.getenv("RAILWAY_PUBLIC_DOMAIN") or "").strip()
+    dom = re.sub(r"^(https?|wss?)://", "", dom).rstrip("/")
+    return f"wss://{dom}/ws" if dom else None
+
+
+@bot.tree.command(name="node-add", description="Get the one-line install command for a node (owner / main admin)")
+@app_commands.describe(node="Which node slot this VPS will be")
+@app_commands.choices(node=NODE_CHOICES)
+async def node_add(interaction: discord.Interaction, node: app_commands.Choice[str]):
+    if not can_add_admin(interaction.user.id):
+        return await interaction.response.send_message("⛔ Only the owner and main admins can add nodes.", ephemeral=True)
+    key = node.value
+    token = "".join(secrets.choice(string.ascii_letters + string.digits) for _ in range(32))
+    db.execute(
+        "INSERT INTO node_tokens VALUES(?, ?) ON CONFLICT(node_key) DO UPDATE SET token=excluded.token", (key, token)
+    )
+    db.commit()
+    old = hub.conns.get(key)  # a new token replaces the old one, so drop any agent using it
+    if old is not None and not old.closed:
+        await old.close()
+    url = bot_ws_url()
+    repo = os.getenv("REPO_URL", "https://github.com/askyt128/vps-bot-v1.git")
+    folder = repo.rstrip("/").removesuffix(".git").split("/")[-1]
+    cmd = (
+        f"git clone {repo} && cd {folder}/agent && "
+        f"BOT_URL={url or 'wss://YOUR-BOT-DOMAIN/ws'} NODE_KEY={key} NODE_TOKEN={token} bash install.sh"
+    )
+    msg = (
+        f"**{node_label(key)}**: run this on the VPS as root:\n```bash\n{cmd}\n```\n"
+        "Keep it private, the token is this node's password. Running `/node-add` again for the same node "
+        "makes a new token and disconnects the old one."
+    )
+    if not url:
+        msg += (
+            "\n\n⚠️ I don't know this bot's public address yet. Generate a domain for the bot service on Railway "
+            "(or set the `PUBLIC_URL` variable), then run `/node-add` again."
+        )
+    await interaction.response.send_message(msg, ephemeral=True)
+
+
 # ───────────────────────── /help ─────────────────────────
 @bot.tree.command(name="help", description="Show all commands and how to use them")
 async def help_cmd(interaction: discord.Interaction):
@@ -636,6 +752,7 @@ async def help_cmd(interaction: discord.Interaction):
         )
     if role in ("owner", "main"):
         e.add_field(name="/add admin `user`", value="Give someone the Admin role.", inline=False)
+        e.add_field(name="/node-add `node`", value="Get the one-line install command to connect a VPS as that node.", inline=False)
     if role == "owner":
         e.add_field(name="/add main-admin `user`", value="Give someone the Main Admin role.", inline=False)
         e.add_field(name="/bot `on|off`", value="Turn the bot on or off for everyone except you.", inline=False)
